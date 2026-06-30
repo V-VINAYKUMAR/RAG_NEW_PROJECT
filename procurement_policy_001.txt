@@ -1,0 +1,141 @@
+# Plain-Vanilla RAG System
+**Defence Procurement Policy Q&A**
+
+A clean, end-to-end Retrieval-Augmented Generation (RAG) pipeline that answers natural-language questions grounded strictly in a provided corpus of policy documents.
+
+---
+
+## Quick Start
+
+```bash
+# 1. Install dependencies
+pip install -r requirements.txt
+
+# 2. Set your Gemini API key
+cp .env.example .env
+# Edit .env and paste your key from Google AI Studio
+
+# 3. Index the corpus (run once)
+python main.py ingest --data-dir ./data
+
+# 4. Ask questions
+python main.py query "What is the threshold for a micro-purchase?"
+python main.py query --verbose "Who approves sole-source contracts?"
+
+# 5. Batch evaluation
+python main.py eval --questions questions.csv --output results.json
+```
+
+---
+
+## Getting the Dataset
+
+Download from the Kaggle competition page:
+```
+https://www.kaggle.com/competitions/defence-rag-procurement-policy-reasoning-challenge/data
+```
+Place the documents in `./data/` and the questions CSV alongside `main.py`.
+
+---
+
+## Pipeline Design
+
+```
+corpus documents
+      │
+      ▼
+  [1] INGEST & CHUNK
+      • Supports .txt, .pdf, .md, .json
+      • Chunk size: 800 chars / 160 overlap
+      • Why: policy paragraphs average ~600 chars;
+        800 chars captures a full rule with context;
+        20% overlap prevents splitting a sentence across
+        chunks and losing continuity.
+      │
+      ▼
+  [2] EMBED
+      • Model: all-MiniLM-L6-v2  (384-dim)
+      • Why: fast, no GPU needed, strong semantic
+        similarity for English formal text.
+      │
+      ▼
+  [3] STORE
+      • Backend: ChromaDB (persistent on disk)
+      • Distance metric: cosine
+      • Why: cosine is query-length-agnostic, which matters
+        when questions are short and document chunks are long.
+      │
+─────────────── query time ─────────────────────────
+      │
+  [4] RETRIEVE
+      • k = 5 top chunks
+      • Unanswerable guard: if best chunk cosine similarity
+        < 0.35 (distance > 0.65), the question is flagged
+        as unanswerable before calling the LLM.
+      │
+      ▼
+  [5] GENERATE
+      • Model: Gemini 1.5 Flash (free tier)
+      • Prompt instructs the model to:
+          – use ONLY the provided context
+          – cite each source as [Source: filename]
+          – respond with a fixed string if it cannot answer
+      │
+      ▼
+  Answer + Citations
+```
+
+---
+
+## Handling Unanswerable Questions
+
+Two complementary mechanisms:
+
+| Layer | Mechanism | When it fires |
+|---|---|---|
+| Retriever | Cosine distance threshold (0.65) | No chunk is semantically close enough |
+| Generator | Prompt instruction | Chunks retrieved but don't contain the answer |
+
+If either fires, the system returns:
+> *"I cannot answer this question based on the provided documents."*
+
+---
+
+## Evaluation Metrics
+
+| Metric | What it measures | Implementation |
+|---|---|---|
+| **answer_rate** | Fraction of questions the system answers (vs. "cannot answer") | Count of non-unanswerable responses |
+| **citation_rate** | Fraction of answers containing at least one `[Source: ...]` | Regex check on answer text |
+| **avg_top1_similarity** | Average cosine similarity of best-retrieved chunk | Proxy for retrieval quality; if low, retriever is struggling |
+| **avg_rouge_l** | ROUGE-L F1 vs. reference answers | Only computed when reference answers are provided in the CSV |
+
+Run evaluation:
+```bash
+python main.py eval --questions questions.csv --output results.json
+```
+
+The output JSON contains both aggregate metrics and per-question results (answer, sources, similarity scores).
+
+---
+
+## Key Design Choices & Rationale
+
+| Choice | Decision | Why |
+|---|---|---|
+| Chunk size | 800 chars / 160 overlap | Fits one policy clause; 20% overlap avoids boundary loss |
+| Embedding model | all-MiniLM-L6-v2 | Fast (no GPU), good semantic quality for formal English |
+| Vector store | ChromaDB | Persistent, zero-config, built-in cosine similarity |
+| LLM | Gemini 1.5 Flash | Free tier, low latency, 1M context window |
+| k | 5 | Enough context for multi-clause answers; avoids context bloat |
+| Unanswerable threshold | distance > 0.65 | Empirically tuned; reduces hallucination on out-of-scope questions |
+
+---
+
+## What I'd Improve With More Time
+
+1. **Re-ranking**: Add a cross-encoder (e.g. `ms-marco-MiniLM-L-6-v2`) to re-rank the top-20 retrieved chunks before passing top-5 to the LLM — significantly improves precision.
+2. **Hybrid search**: Combine dense (vector) retrieval with BM25 keyword search. Dense catches semantics; BM25 catches exact acronyms and regulation numbers common in defence procurement docs.
+3. **Chunking by section**: Parse document headings and treat each section as a chunk unit, rather than fixed-size splitting — preserves semantic coherence.
+4. **Answer verification**: Second LLM call to verify the answer is fully grounded in the retrieved chunks (faithfulness check).
+5. **Query rewriting**: For complex questions, decompose into sub-questions, retrieve for each, then synthesise — handles multi-hop reasoning better.
